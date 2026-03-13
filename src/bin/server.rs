@@ -2,9 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aoma::http::{AppState, build_http_router};
-use aoma::scheduler::consolidation_loop;
-use aoma::service::MemoryService;
-use aoma::watch::watch_folder;
+use aoma::service::{BackgroundConfig, MemoryService};
 use dotenv::dotenv;
 
 fn env_bool(name: &str, default: bool) -> bool {
@@ -37,24 +35,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let consolidation_enabled = env_bool("CONSOLIDATION_LOOP_ENABLED", true);
     let consolidate_every_minutes = env_u64("CONSOLIDATE_EVERY_MINUTES", 30);
 
-    let mut background_tasks = Vec::new();
-    if watch_enabled {
-        let svc = Arc::clone(&service);
-        let path = std::path::PathBuf::from(&watch_path);
-        let poll = Duration::from_secs(watch_poll_seconds.max(1));
-        background_tasks.push(tokio::spawn(async move {
-            if let Err(err) = watch_folder(svc, path, poll).await {
-                eprintln!("watch task stopped: {}", err);
-            }
-        }));
-    }
-
-    if consolidation_enabled {
-        let svc = Arc::clone(&service);
-        background_tasks.push(tokio::spawn(async move {
-            consolidation_loop(svc, consolidate_every_minutes).await;
-        }));
-    }
+    let mut background = service.start_background(BackgroundConfig {
+        watch_enabled,
+        watch_path: std::path::PathBuf::from(&watch_path),
+        watch_poll_interval: Duration::from_secs(watch_poll_seconds.max(1)),
+        consolidation_enabled,
+        consolidate_every_minutes: consolidate_every_minutes.max(1),
+    });
 
     let state = AppState { service };
     let app = build_http_router(state);
@@ -84,9 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(shutdown)
         .await?;
 
-    for task in background_tasks {
-        task.abort();
-    }
+    background.shutdown();
 
     Ok(())
 }

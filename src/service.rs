@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 use std::{path::Path, path::PathBuf};
 
 use base64::Engine;
@@ -15,6 +16,8 @@ use thiserror::Error;
 
 use crate::agent::build_memory_orchestrator;
 use crate::db::{ClearAllResult, MemoryRow, MemoryStats, StoreError, TursoStore};
+use crate::scheduler::consolidation_loop;
+use crate::watch::watch_folder;
 
 #[derive(Debug, Error)]
 pub enum MemoryServiceInitError {
@@ -68,6 +71,45 @@ pub struct DeleteResult {
     pub memory_id: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct BackgroundConfig {
+    pub watch_enabled: bool,
+    pub watch_path: PathBuf,
+    pub watch_poll_interval: Duration,
+    pub consolidation_enabled: bool,
+    pub consolidate_every_minutes: u64,
+}
+
+impl Default for BackgroundConfig {
+    fn default() -> Self {
+        Self {
+            watch_enabled: true,
+            watch_path: PathBuf::from("./inbox"),
+            watch_poll_interval: Duration::from_secs(5),
+            consolidation_enabled: true,
+            consolidate_every_minutes: 30,
+        }
+    }
+}
+
+pub struct BackgroundHandle {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl BackgroundHandle {
+    pub fn shutdown(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for BackgroundHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[derive(Clone)]
 pub struct MemoryService {
     store: Arc<TursoStore>,
@@ -100,6 +142,30 @@ impl MemoryService {
 
     pub fn store(&self) -> Arc<TursoStore> {
         Arc::clone(&self.store)
+    }
+
+    pub fn start_background(self: &Arc<Self>, config: BackgroundConfig) -> BackgroundHandle {
+        let mut tasks = Vec::new();
+
+        if config.watch_enabled {
+            let svc = Arc::clone(self);
+            let path = config.watch_path.clone();
+            let poll = config.watch_poll_interval;
+            tasks.push(tokio::spawn(async move {
+                if let Err(err) = watch_folder(svc, path, poll).await {
+                    eprintln!("watch task stopped: {}", err);
+                }
+            }));
+        }
+
+        if config.consolidation_enabled {
+            let svc = Arc::clone(self);
+            tasks.push(tokio::spawn(async move {
+                consolidation_loop(svc, config.consolidate_every_minutes).await;
+            }));
+        }
+
+        BackgroundHandle { tasks }
     }
 
     pub async fn query(
