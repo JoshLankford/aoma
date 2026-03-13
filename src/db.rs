@@ -34,7 +34,7 @@ pub struct NewMemory {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MemoryRow {
     pub id: i64,
     pub source: String,
@@ -54,7 +54,7 @@ pub struct ConsolidationEdge {
     pub relationship: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ConsolidationRow {
     pub id: i64,
     pub source_ids: Vec<i64>,
@@ -63,14 +63,14 @@ pub struct ConsolidationRow {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MemoryStats {
     pub total_memories: i64,
     pub unconsolidated: i64,
     pub consolidations: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ClearAllResult {
     pub memories_deleted: u64,
     pub consolidations_deleted: u64,

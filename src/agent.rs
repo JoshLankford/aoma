@@ -18,6 +18,7 @@ pub fn build_memory_orchestrator(
 ) -> Agent<gemini::CompletionModel> {
     client
         .agent(model)
+        .default_max_turns(4)
         .preamble(
             "You are a memory orchestrator. Use tools to manage memory data. \
              For status requests, call get_memory_stats. \
