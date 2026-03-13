@@ -1,7 +1,14 @@
 use std::sync::Arc;
+use std::{path::Path, path::PathBuf};
 
+use base64::Engine;
+use rig::OneOrMany;
 use rig::agent::Agent;
 use rig::completion::{Prompt, PromptError};
+use rig::message::{
+    AudioMediaType, Document, DocumentMediaType, DocumentSourceKind, ImageMediaType, Message,
+    MimeType, UserContent, Video, VideoMediaType,
+};
 use rig::providers::gemini;
 use serde::Serialize;
 use thiserror::Error;
@@ -27,6 +34,8 @@ pub enum MemoryServiceError {
     Store(#[from] StoreError),
     #[error("agent error: {0}")]
     Agent(#[from] PromptError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 #[derive(Debug, Serialize)]
@@ -66,6 +75,8 @@ pub struct MemoryService {
 }
 
 impl MemoryService {
+    const MAX_INLINE_BYTES: usize = 20 * 1024 * 1024;
+
     pub fn new(store: Arc<TursoStore>, agent: Arc<Agent<gemini::CompletionModel>>) -> Self {
         Self { store, agent }
     }
@@ -79,7 +90,11 @@ impl MemoryService {
         let model =
             std::env::var("MODEL").unwrap_or_else(|_| "gemini-3.1-flash-lite-preview".to_string());
 
-        let agent = Arc::new(build_memory_orchestrator(&client, &model, Arc::clone(&store)));
+        let agent = Arc::new(build_memory_orchestrator(
+            &client,
+            &model,
+            Arc::clone(&store),
+        ));
         Ok(Self { store, agent })
     }
 
@@ -87,7 +102,10 @@ impl MemoryService {
         Arc::clone(&self.store)
     }
 
-    pub async fn query(&self, question: impl AsRef<str>) -> Result<QueryResult, MemoryServiceError> {
+    pub async fn query(
+        &self,
+        question: impl AsRef<str>,
+    ) -> Result<QueryResult, MemoryServiceError> {
         let question = question.as_ref().trim().to_string();
         if question.is_empty() {
             return Err(MemoryServiceError::InvalidInput(
@@ -121,6 +139,125 @@ impl MemoryService {
         );
 
         let response = self.agent.prompt(prompt).await?;
+        Ok(IngestResult {
+            status: "ingested".to_string(),
+            response,
+        })
+    }
+
+    fn mime_from_extension(path: &Path) -> Option<&'static str> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        match ext.as_str() {
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" => Some("image/jpeg"),
+            "gif" => Some("image/gif"),
+            "webp" => Some("image/webp"),
+            "bmp" => Some("image/bmp"),
+            "svg" => Some("image/svg+xml"),
+            "mp3" => Some("audio/mp3"),
+            "wav" => Some("audio/wav"),
+            "ogg" => Some("audio/ogg"),
+            "flac" => Some("audio/flac"),
+            "m4a" => Some("audio/m4a"),
+            "aac" => Some("audio/aac"),
+            "mp4" => Some("video/mp4"),
+            "webm" => Some("video/webm"),
+            "mov" => Some("video/mov"),
+            "avi" => Some("video/avi"),
+            "mkv" => Some("video/x-matroska"),
+            "pdf" => Some("application/pdf"),
+            _ => None,
+        }
+    }
+
+    fn media_content_from_bytes(mime: &str, bytes: Vec<u8>) -> Option<UserContent> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+
+        if let Some(media_type) = ImageMediaType::from_mime_type(mime) {
+            return Some(UserContent::image_base64(b64, Some(media_type), None));
+        }
+        if mime.starts_with("image/") {
+            return Some(UserContent::image_base64(b64, None, None));
+        }
+        if let Some(media_type) = AudioMediaType::from_mime_type(mime) {
+            return Some(UserContent::audio(b64, Some(media_type)));
+        }
+        if let Some(media_type) = VideoMediaType::from_mime_type(mime) {
+            return Some(UserContent::Video(Video {
+                data: DocumentSourceKind::Base64(b64),
+                media_type: Some(media_type),
+                additional_params: None,
+            }));
+        }
+        if mime.starts_with("video/") {
+            return Some(UserContent::Video(Video {
+                data: DocumentSourceKind::Base64(b64),
+                media_type: None,
+                additional_params: None,
+            }));
+        }
+        if let Some(media_type) = DocumentMediaType::from_mime_type(mime) {
+            return Some(UserContent::Document(Document {
+                data: DocumentSourceKind::Base64(b64),
+                media_type: Some(media_type),
+                additional_params: None,
+            }));
+        }
+        None
+    }
+
+    pub async fn ingest_file(
+        &self,
+        file_path: impl Into<PathBuf>,
+    ) -> Result<IngestResult, MemoryServiceError> {
+        let path = file_path.into();
+        let mime = Self::mime_from_extension(&path).ok_or_else(|| {
+            MemoryServiceError::InvalidInput(format!(
+                "unsupported media/document extension for file: {}",
+                path.display()
+            ))
+        })?;
+
+        let bytes = tokio::fs::read(&path).await?;
+        if bytes.len() > Self::MAX_INLINE_BYTES {
+            return Err(MemoryServiceError::InvalidInput(format!(
+                "file too large for inline ingestion: {} bytes (max {})",
+                bytes.len(),
+                Self::MAX_INLINE_BYTES
+            )));
+        }
+
+        let media_content = Self::media_content_from_bytes(mime, bytes).ok_or_else(|| {
+            MemoryServiceError::InvalidInput(format!(
+                "unsupported mime type for multimodal: {mime}"
+            ))
+        })?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+
+        let instruction = format!(
+            "Remember this file (source: {file_name}, type: {mime}). \
+             Thoroughly analyze the file content and call store_memory with: \
+             raw_text=full detailed description, summary=1-2 sentences, entities, topics, and importance."
+        );
+
+        let content = OneOrMany::many(vec![UserContent::text(instruction), media_content])
+            .map_err(|_| {
+                MemoryServiceError::InvalidInput(
+                    "failed to build multimodal message content".to_string(),
+                )
+            })?;
+        let message = Message::User { content };
+
+        let response = self.agent.prompt(message).await?;
         Ok(IngestResult {
             status: "ingested".to_string(),
             response,
