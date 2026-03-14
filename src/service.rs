@@ -114,13 +114,20 @@ impl Drop for BackgroundHandle {
 pub struct MemoryService {
     store: Arc<TursoStore>,
     agent: Arc<Agent<gemini::CompletionModel>>,
+    max_turns: usize,
+    consolidation_max_turns: usize,
 }
 
 impl MemoryService {
     const MAX_INLINE_BYTES: usize = 20 * 1024 * 1024;
 
     pub fn new(store: Arc<TursoStore>, agent: Arc<Agent<gemini::CompletionModel>>) -> Self {
-        Self { store, agent }
+        Self {
+            store,
+            agent,
+            max_turns: 6,
+            consolidation_max_turns: 8,
+        }
     }
 
     pub async fn from_env() -> Result<Self, MemoryServiceInitError> {
@@ -132,12 +139,26 @@ impl MemoryService {
         let model =
             std::env::var("MODEL").unwrap_or_else(|_| "gemini-3.1-flash-lite-preview".to_string());
 
+        let max_turns = std::env::var("MAX_TURNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6usize);
+        let consolidation_max_turns = std::env::var("CONSOLIDATION_MAX_TURNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8usize);
+
         let agent = Arc::new(build_memory_orchestrator(
             &client,
             &model,
             Arc::clone(&store),
         ));
-        Ok(Self { store, agent })
+        Ok(Self {
+            store,
+            agent,
+            max_turns,
+            consolidation_max_turns,
+        })
     }
 
     pub fn store(&self) -> Arc<TursoStore> {
@@ -181,7 +202,10 @@ impl MemoryService {
 
         let answer = self
             .agent
-            .prompt(format!("Answer this question using my memories: {question}"))
+            .prompt(format!(
+                "Answer this question using my memories: {question}"
+            ))
+            .max_turns(self.max_turns)
             .await?;
 
         Ok(QueryResult { question, answer })
@@ -204,7 +228,7 @@ impl MemoryService {
             "Remember this information (source: {source}):\n\n{text}\n\nUse store_memory to persist it."
         );
 
-        let response = self.agent.prompt(prompt).await?;
+        let response = self.agent.prompt(prompt).max_turns(self.max_turns).await?;
         Ok(IngestResult {
             status: "ingested".to_string(),
             response,
@@ -323,7 +347,7 @@ impl MemoryService {
             })?;
         let message = Message::User { content };
 
-        let response = self.agent.prompt(message).await?;
+        let response = self.agent.prompt(message).max_turns(self.max_turns).await?;
         Ok(IngestResult {
             status: "ingested".to_string(),
             response,
@@ -339,15 +363,18 @@ impl MemoryService {
             });
         }
 
-        let memories_json = serde_json::to_string(&memories)
-            .unwrap_or_else(|_| "[]".to_string());
+        let memories_json = serde_json::to_string(&memories).unwrap_or_else(|_| "[]".to_string());
 
         let prompt = format!(
             "Here are {count} unconsolidated memories (do NOT call read_unconsolidated_memories, the data is already provided):\n\n{memories_json}\n\nFind connections and patterns across them, then call store_consolidation.",
             count = memories.len(),
         );
 
-        let response = self.agent.prompt(prompt).await?;
+        let response = self
+            .agent
+            .prompt(prompt)
+            .max_turns(self.consolidation_max_turns)
+            .await?;
         Ok(ConsolidateResult {
             status: "done".to_string(),
             response,
