@@ -76,6 +76,7 @@ pub struct BackgroundConfig {
     pub watch_enabled: bool,
     pub watch_path: PathBuf,
     pub watch_poll_interval: Duration,
+    pub watch_text_max_chars: usize,
     pub consolidation_enabled: bool,
     pub consolidate_every_minutes: u64,
 }
@@ -86,6 +87,7 @@ impl Default for BackgroundConfig {
             watch_enabled: true,
             watch_path: PathBuf::from("./inbox"),
             watch_poll_interval: Duration::from_secs(5),
+            watch_text_max_chars: 10_000,
             consolidation_enabled: true,
             consolidate_every_minutes: 30,
         }
@@ -116,10 +118,10 @@ pub struct MemoryService {
     agent: Arc<Agent<gemini::CompletionModel>>,
     max_turns: usize,
     consolidation_max_turns: usize,
+    max_inline_bytes: usize,
 }
 
 impl MemoryService {
-    const MAX_INLINE_BYTES: usize = 20 * 1024 * 1024;
 
     pub fn new(store: Arc<TursoStore>, agent: Arc<Agent<gemini::CompletionModel>>) -> Self {
         Self {
@@ -127,6 +129,7 @@ impl MemoryService {
             agent,
             max_turns: 6,
             consolidation_max_turns: 8,
+            max_inline_bytes: 20 * 1024 * 1024,
         }
     }
 
@@ -147,6 +150,10 @@ impl MemoryService {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(8usize);
+        let max_inline_bytes = std::env::var("MAX_INLINE_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20 * 1024 * 1024usize);
 
         let agent = Arc::new(build_memory_orchestrator(
             &client,
@@ -158,6 +165,7 @@ impl MemoryService {
             agent,
             max_turns,
             consolidation_max_turns,
+            max_inline_bytes,
         })
     }
 
@@ -172,8 +180,9 @@ impl MemoryService {
             let svc = Arc::clone(self);
             let path = config.watch_path.clone();
             let poll = config.watch_poll_interval;
+            let text_max_chars = config.watch_text_max_chars;
             tasks.push(tokio::spawn(async move {
-                if let Err(err) = watch_folder(svc, path, poll).await {
+                if let Err(err) = watch_folder(svc, path, poll, text_max_chars).await {
                     eprintln!("watch task stopped: {}", err);
                 }
             }));
@@ -314,11 +323,11 @@ impl MemoryService {
         })?;
 
         let bytes = tokio::fs::read(&path).await?;
-        if bytes.len() > Self::MAX_INLINE_BYTES {
+        if bytes.len() > self.max_inline_bytes {
             return Err(MemoryServiceError::InvalidInput(format!(
                 "file too large for inline ingestion: {} bytes (max {})",
                 bytes.len(),
-                Self::MAX_INLINE_BYTES
+                self.max_inline_bytes
             )));
         }
 

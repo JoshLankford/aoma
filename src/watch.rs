@@ -46,7 +46,13 @@ fn is_media_ext(ext: &str) -> bool {
 }
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
-    input.chars().take(max_chars).collect()
+    if input.chars().count() > max_chars {
+        let mut s: String = input.chars().take(max_chars).collect();
+        s.push_str(&format!("\n[truncated at {max_chars} chars]"));
+        s
+    } else {
+        input.to_string()
+    }
 }
 
 async fn read_sorted_entries(folder: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
@@ -63,6 +69,7 @@ pub async fn watch_folder(
     service: Arc<MemoryService>,
     folder: PathBuf,
     poll_interval: Duration,
+    text_max_chars: usize,
 ) -> Result<(), WatchError> {
     tokio::fs::create_dir_all(&folder).await?;
 
@@ -92,7 +99,7 @@ pub async fn watch_folder(
 
                     let ingest_result = if is_text_ext(&ext) {
                         let bytes = tokio::fs::read(&path).await?;
-                        let text = truncate_chars(&String::from_utf8_lossy(&bytes), 10_000);
+                        let text = truncate_chars(&String::from_utf8_lossy(&bytes), text_max_chars);
                         if text.trim().is_empty() {
                             Ok(())
                         } else {

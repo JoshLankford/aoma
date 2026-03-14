@@ -31,6 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let watch_enabled = env_bool("WATCH_ENABLED", true);
     let watch_path = std::env::var("WATCH_PATH").unwrap_or_else(|_| "./inbox".to_string());
     let watch_poll_seconds = env_u64("WATCH_POLL_SECONDS", 5);
+    let watch_text_max_chars = env_u64("WATCH_TEXT_MAX_CHARS", 10_000) as usize;
 
     let consolidation_enabled = env_bool("CONSOLIDATION_LOOP_ENABLED", true);
     let consolidate_every_minutes = env_u64("CONSOLIDATE_EVERY_MINUTES", 30);
@@ -39,6 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         watch_enabled,
         watch_path: std::path::PathBuf::from(&watch_path),
         watch_poll_interval: Duration::from_secs(watch_poll_seconds.max(1)),
+        watch_text_max_chars,
         consolidation_enabled,
         consolidate_every_minutes: consolidate_every_minutes.max(1),
     });
