@@ -181,7 +181,7 @@ impl MemoryService {
 
         let answer = self
             .agent
-            .prompt(format!("Based on my memories, answer: {question}"))
+            .prompt(format!("Answer this question using my memories: {question}"))
             .await?;
 
         Ok(QueryResult { question, answer })
