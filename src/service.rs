@@ -331,11 +331,23 @@ impl MemoryService {
     }
 
     pub async fn consolidate(&self) -> Result<ConsolidateResult, MemoryServiceError> {
-        let response = self
-            .agent
-            .prompt("Consolidate unconsolidated memories. Find connections and patterns.")
-            .await?;
+        let memories = self.store.read_unconsolidated_memories(10).await?;
+        if memories.is_empty() {
+            return Ok(ConsolidateResult {
+                status: "skipped".to_string(),
+                response: "no unconsolidated memories".to_string(),
+            });
+        }
 
+        let memories_json = serde_json::to_string(&memories)
+            .unwrap_or_else(|_| "[]".to_string());
+
+        let prompt = format!(
+            "Here are {count} unconsolidated memories (do NOT call read_unconsolidated_memories, the data is already provided):\n\n{memories_json}\n\nFind connections and patterns across them, then call store_consolidation.",
+            count = memories.len(),
+        );
+
+        let response = self.agent.prompt(prompt).await?;
         Ok(ConsolidateResult {
             status: "done".to_string(),
             response,
